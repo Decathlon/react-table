@@ -1,8 +1,10 @@
 import * as React from "react";
-import { isEqual } from "lodash";
+
 import { getScrollbarSize } from "./utils/table";
 
 export const SCROLLBAR_SIZE = getScrollbarSize();
+
+const SCROLL_END_THRESHOLD = 5;
 
 export enum ScrollDirection {
   up = "up",
@@ -11,269 +13,213 @@ export enum ScrollDirection {
   left = "left",
 }
 
-export const VERTICAL_SCROLL_DIRECTIONS = [ScrollDirection.up, ScrollDirection.down];
+export const VERTICAL_SCROLL_DIRECTIONS: ReadonlyArray<ScrollDirection> = [ScrollDirection.up, ScrollDirection.down];
 
-export const HORIZONTAL_SCROLL_DIRECTIONS = [ScrollDirection.left, ScrollDirection.right];
+export const HORIZONTAL_SCROLL_DIRECTIONS: ReadonlyArray<ScrollDirection> = [ScrollDirection.left, ScrollDirection.right];
 
 export enum ScrollOrigin {
-  /**  Scrolling is native if it is enabled by the scroll bar */
+  /** Scroll triggered by the native scrollbar */
   native = "native",
-  /**  External otherwise */
+  /** Scroll triggered by an imperative call (scrollToTop / scrollToLeft) */
   external = "external",
 }
 
 export interface IOnScroll {
-  /**  The scroll direction */
+  /** The scroll direction(s) detected since the last event */
   directions: ScrollDirection[];
-  /**  The origin of scrolling (native: scroll bar, external: scrollTo functions) */
+  /** The origin of the scroll (native scrollbar vs imperative call) */
   scrollOrigin: ScrollOrigin;
-  /**  True if the top of the scroll bar is reached */
   maxTopReached: boolean;
-  /**  True if the bottom of the scroll bar is reached */
   maxBottomReached: boolean;
-  /**  True if the left of the scroll bar is reached */
   maxLeftReached: boolean;
-  /**  True if the right of the scroll bar is reached */
   maxRightReached: boolean;
-  /** The vertical scroll value */
   scrollTop: number;
-  /** The horizontal scroll value */
   scrollLeft: number;
 }
 
+export interface IScrollerHandle {
+  scrollToLeft: (scrollLeft: number) => boolean;
+  scrollToTop: (scrollTop: number) => boolean;
+  getScrollValues: () => IOnScroll;
+}
+
 export interface IScrollerProps {
-  /** The global content width */
+  /** The total content width */
   virtualWidth: number;
-  /**  The global content height */
+  /** The total content height */
   virtualHeight: number;
-  /**  The width of the visible window */
+  /** Visible viewport width */
   width: number;
-  /**  The height of the visible window */
+  /** Visible viewport height */
   height: number;
   /** The custom scrollbar size */
   scrollbarSize?: number;
-  /**  The horizontal part width of the scroll bar */
+  /** Width of one horizontal "page" — used to keep relative position when virtualWidth changes */
   horizontalPartWidth?: number;
-  /** Ignored parts indexes */
+  /** Indexes of horizontal parts excluded from layout */
   ignoredHorizontalParts?: number[];
-  children?: JSX.Element;
-  /**  Called when the scroll container has been scrolled */
+  children?: React.ReactNode;
+  /** Called when the user (or scrollTo*) scrolls the container */
   onScroll: (scrollValues: IOnScroll) => void;
 }
 
-const defaultScroll = { scrollLeft: 0, scrollTop: 0 };
+const Scroller = React.forwardRef<IScrollerHandle, IScrollerProps>(function Scroller(
+  {
+    virtualWidth,
+    virtualHeight,
+    width,
+    height,
+    scrollbarSize = SCROLLBAR_SIZE,
+    horizontalPartWidth,
+    ignoredHorizontalParts,
+    children,
+    onScroll,
+  },
+  ref,
+) {
+  const containerRef = React.useRef<HTMLDivElement | null>(null);
+  const scrollOriginRef = React.useRef<ScrollOrigin>(ScrollOrigin.native);
+  const previousScrollTopRef = React.useRef<number>(0);
+  const previousScrollLeftRef = React.useRef<number>(0);
+  const scrollTopMaxRef = React.useRef<number>(0);
+  const scrollLeftMaxRef = React.useRef<number>(0);
+  const previousIgnoredPartsRef = React.useRef<number[] | undefined>(ignoredHorizontalParts);
+  const previousVirtualWidthRef = React.useRef<number>(virtualWidth);
 
-class Scroller extends React.Component<IScrollerProps> {
-  public static defaultProps = {
-    scrollbarSize: SCROLLBAR_SIZE,
-  };
+  const hasHorizontalScrollBar = virtualWidth > width;
+  const hasVerticalScrollBar = virtualHeight > height;
+  const verticalScrollBar = hasVerticalScrollBar ? scrollbarSize : 0;
+  const horizontalScrollBar = hasHorizontalScrollBar ? scrollbarSize : 0;
+  // We still need a minimum dimension equal to scrollbarSize
+  const minWidth = width || scrollbarSize;
+  const minHeight = height || scrollbarSize;
 
-  private scrollerContainer = React.createRef<HTMLDivElement>();
+  // Recompute scroll bounds whenever the viewport or content size changes.
+  React.useLayoutEffect(() => {
+    scrollTopMaxRef.current = virtualHeight - height - SCROLL_END_THRESHOLD + horizontalScrollBar;
+    scrollLeftMaxRef.current = virtualWidth - width - SCROLL_END_THRESHOLD + verticalScrollBar;
+  }, [virtualHeight, virtualWidth, width, height, verticalScrollBar, horizontalScrollBar]);
 
-  private scrollOrigin: ScrollOrigin = ScrollOrigin.native;
+  const getScrollDirections = React.useCallback((): ScrollDirection[] => {
+    const node = containerRef.current;
+    if (!node) return [];
+    const directions: ScrollDirection[] = [];
+    if (previousScrollTopRef.current > node.scrollTop) directions.push(ScrollDirection.up);
+    else if (previousScrollTopRef.current < node.scrollTop) directions.push(ScrollDirection.down);
+    if (previousScrollLeftRef.current > node.scrollLeft) directions.push(ScrollDirection.left);
+    else if (previousScrollLeftRef.current < node.scrollLeft) directions.push(ScrollDirection.right);
+    return directions;
+  }, []);
 
-  private scrollTopMax = 0;
-
-  private scrollLeftMax = 0;
-
-  private currentScrollTop = 0;
-
-  private currentScrollLeft = 0;
-
-  private prevIgnoredHorizontalParts?: number[];
-
-  public componentDidMount() {
-    this.initializeMaxScrollValues();
-  }
-
-  /*
-    We update the Scroll component only if his props are modified.
-  */
-  public shouldComponentUpdate(nextProps: IScrollerProps) {
-    return !isEqual(nextProps, this.props);
-  }
-
-  public componentDidUpdate(prevProps: IScrollerProps) {
-    this.initializeMaxScrollValues();
-    const { ignoredHorizontalParts } = this.props;
-    if (ignoredHorizontalParts !== prevProps.ignoredHorizontalParts) {
-      this.prevIgnoredHorizontalParts = prevProps.ignoredHorizontalParts;
-    }
-    this.keepHorizontalScrollLeft(prevProps);
-  }
-
-  /*
-    keep the relative scrollLeft value when the virtualWidth has been changed
-  */
-  private keepHorizontalScrollLeft = (prevProps: IScrollerProps) => {
-    const { virtualWidth, horizontalPartWidth, ignoredHorizontalParts } = this.props;
-    if (this.scrollerContainer.current && horizontalPartWidth) {
-      const { scrollLeft } = this.scrollerContainer.current;
-      if (prevProps.virtualWidth !== virtualWidth && scrollLeft) {
-        const diff = prevProps.virtualWidth - virtualWidth;
-        const percentageDiff = (100 * diff) / prevProps.virtualWidth;
-        const newRelativeDiff = (virtualWidth * percentageDiff) / 100;
-        const nbIgnoredHorizontalParts = ignoredHorizontalParts?.length || 0;
-        const nbPrevIgnoredHorizontalParts = this.prevIgnoredHorizontalParts?.length || 0;
-        const nbRemovedParts = nbPrevIgnoredHorizontalParts - nbIgnoredHorizontalParts;
-        // 1 if added or -1 if scrollable parts are removed ;
-        const changeDirection = diff >= 0 ? -1 : 1;
-        if (nbRemovedParts !== 0) {
-          const newLeft = scrollLeft - newRelativeDiff + (changeDirection * newRelativeDiff) / nbRemovedParts;
-          this.scrollToLeft(newLeft);
-        }
-      }
-    }
-  };
-
-  private initializeMaxScrollValues = () => {
-    const { virtualHeight, virtualWidth, width, height, scrollbarSize = SCROLLBAR_SIZE } = this.props;
-    const hasHorizontalScrollBar = virtualWidth > width;
-    const hasVerticalScrollBar = virtualHeight > height;
-    const verticalScrollBar = hasVerticalScrollBar ? scrollbarSize : 0;
-    const horizontalScrollBar = hasHorizontalScrollBar ? scrollbarSize : 0;
-    // We calculate the maximum value of the scroll
-    this.scrollTopMax = virtualHeight - height - 5 + horizontalScrollBar;
-    // We calculate the maximum value of the scroll left
-    this.scrollLeftMax = virtualWidth - width - 5 + verticalScrollBar;
-  };
-
-  public getScrollDirections = (): ScrollDirection[] => {
-    if (this.scrollerContainer.current) {
-      const { scrollTop, scrollLeft } = this.scrollerContainer.current;
-      // Return the scroll direction value
-      const directions = [];
-
-      if (this.currentScrollTop > scrollTop) {
-        directions.push(ScrollDirection.up);
-      } else if (this.currentScrollTop < scrollTop) {
-        directions.push(ScrollDirection.down);
-      }
-
-      if (this.currentScrollLeft > scrollLeft) {
-        directions.push(ScrollDirection.left);
-      } else if (this.currentScrollLeft < scrollLeft) {
-        directions.push(ScrollDirection.right);
-      }
-      return directions;
-    }
-    return [];
-  };
-
-  public getScrollValues = (): IOnScroll => {
-    const currentScrollContainer = this.scrollerContainer.current;
-    const { scrollTop, scrollLeft } = currentScrollContainer ? this.scrollerContainer.current || defaultScroll : defaultScroll;
+  const getScrollValues = React.useCallback((): IOnScroll => {
+    const node = containerRef.current;
+    const scrollTop = node?.scrollTop ?? 0;
+    const scrollLeft = node?.scrollLeft ?? 0;
     return {
-      directions: this.getScrollDirections(),
-      scrollOrigin: this.scrollOrigin,
+      directions: getScrollDirections(),
+      scrollOrigin: scrollOriginRef.current,
       maxTopReached: scrollTop <= 0,
-      maxBottomReached: scrollTop >= this.scrollTopMax,
+      maxBottomReached: scrollTop >= scrollTopMaxRef.current,
       maxLeftReached: scrollLeft <= 0,
-      maxRightReached: scrollLeft >= this.scrollLeftMax,
+      maxRightReached: scrollLeft >= scrollLeftMaxRef.current,
       scrollTop,
       scrollLeft,
     };
-  };
+  }, [getScrollDirections]);
 
-  private onContainerScroll = (): void => {
-    const { onScroll } = this.props;
-    const currentScrollContainer = this.scrollerContainer.current;
-    const { scrollTop, scrollLeft } = currentScrollContainer ? this.scrollerContainer.current || defaultScroll : defaultScroll;
-    onScroll(this.getScrollValues());
-    // Initialize the current scroll's values
-    this.currentScrollTop = scrollTop;
-    this.currentScrollLeft = scrollLeft;
-    // Initialize the scroll's origine to native
-    this.scrollOrigin = ScrollOrigin.native;
-  };
+  const scrollToLeft = React.useCallback(
+    (scrollLeft: number): boolean => {
+      const node = containerRef.current;
+      if (!node || virtualWidth <= width) return false;
+      const clamped = Math.max(0, Math.min(scrollLeft, scrollLeftMaxRef.current));
+      if (node.scrollLeft === clamped) return false;
+      node.scrollLeft = clamped;
+      scrollOriginRef.current = ScrollOrigin.external;
+      return true;
+    },
+    [virtualWidth, width],
+  );
 
-  public scrollToLeft = (scrollLeft: number) => {
-    const { virtualWidth, width } = this.props;
-    // We can scroll to left only if the virtualWidth is greater than the width
-    if (virtualWidth > width && this.scrollerContainer.current) {
-      let newScrollLeft = scrollLeft;
-      if (newScrollLeft < 0) {
-        newScrollLeft = 0;
-      } else if (newScrollLeft > this.scrollLeftMax) {
-        newScrollLeft = this.scrollLeftMax;
-      }
-      if (this.scrollerContainer.current.scrollLeft !== newScrollLeft) {
-        this.scrollerContainer.current.scrollLeft = newScrollLeft;
-        this.scrollOrigin = ScrollOrigin.external;
-        return true;
-      }
-    }
-    return false;
-  };
+  const scrollToTop = React.useCallback(
+    (scrollTop: number): boolean => {
+      const node = containerRef.current;
+      if (!node || virtualHeight <= height) return false;
+      const clamped = Math.max(0, Math.min(scrollTop, scrollTopMaxRef.current));
+      if (node.scrollTop === clamped) return false;
+      node.scrollTop = clamped;
+      scrollOriginRef.current = ScrollOrigin.external;
+      return true;
+    },
+    [virtualHeight, height],
+  );
 
-  public scrollToTop = (scrollTop: number) => {
-    const { virtualHeight, height } = this.props;
-    // We can scroll to top only if the virtualHeight is greater than the height
-    if (virtualHeight > height && this.scrollerContainer.current) {
-      let newScrollTop = scrollTop;
-      if (newScrollTop < 0) {
-        newScrollTop = 0;
-      } else if (newScrollTop > this.scrollTopMax) {
-        newScrollTop = this.scrollTopMax;
-      }
-      if (this.scrollerContainer.current.scrollTop !== newScrollTop) {
-        this.scrollerContainer.current.scrollTop = newScrollTop;
-        this.scrollOrigin = ScrollOrigin.external;
-        return true;
+  // Preserve relative horizontal position when virtualWidth shrinks/grows because columns were hidden/shown.
+  React.useLayoutEffect(() => {
+    const node = containerRef.current;
+    const prevVirtualWidth = previousVirtualWidthRef.current;
+    if (node && horizontalPartWidth && prevVirtualWidth !== virtualWidth && node.scrollLeft) {
+      const diff = prevVirtualWidth - virtualWidth;
+      const percentageDiff = (100 * diff) / prevVirtualWidth;
+      const newRelativeDiff = (virtualWidth * percentageDiff) / 100;
+      const nbCurrentParts = ignoredHorizontalParts?.length ?? 0;
+      const nbPreviousParts = previousIgnoredPartsRef.current?.length ?? 0;
+      const nbRemovedParts = nbPreviousParts - nbCurrentParts;
+      const changeDirection = diff >= 0 ? -1 : 1;
+      if (nbRemovedParts !== 0) {
+        const newLeft = node.scrollLeft - newRelativeDiff + (changeDirection * newRelativeDiff) / nbRemovedParts;
+        scrollToLeft(newLeft);
       }
     }
-    return false;
-  };
+    previousVirtualWidthRef.current = virtualWidth;
+    previousIgnoredPartsRef.current = ignoredHorizontalParts;
+  }, [virtualWidth, horizontalPartWidth, ignoredHorizontalParts, scrollToLeft]);
 
-  public render() {
-    const { virtualWidth, virtualHeight, width, height, children, scrollbarSize = SCROLLBAR_SIZE } = this.props;
-    const newChildren = React.Children.map(children, (child) =>
-      React.cloneElement(child as React.ReactElement<any>, {
-        scrollToLeft: this.scrollToLeft,
-        scrollToTop: this.scrollToTop,
-      })
-    );
-    const hasHorizontalScrollBar = virtualWidth > width;
-    const hasVerticalScrollBar = virtualHeight > height;
-    // We still need a minimum dimension equal to scrollbarSize
-    const minHeight = height || scrollbarSize;
-    const minWidth = width || scrollbarSize;
+  React.useImperativeHandle(ref, () => ({ scrollToLeft, scrollToTop, getScrollValues }), [
+    scrollToLeft,
+    scrollToTop,
+    getScrollValues,
+  ]);
 
-    const verticalScrollBar = hasVerticalScrollBar ? scrollbarSize : 0;
-    const horizontalScrollBar = hasHorizontalScrollBar ? scrollbarSize : 0;
+  const onContainerScroll = React.useCallback(() => {
+    const node = containerRef.current;
+    if (!node) return;
+    onScroll(getScrollValues());
+    previousScrollTopRef.current = node.scrollTop;
+    previousScrollLeftRef.current = node.scrollLeft;
+    scrollOriginRef.current = ScrollOrigin.native;
+  }, [onScroll, getScrollValues]);
 
-    return (
+  return (
+    <div
+      data-testid="scroller-container"
+      className="scroller-container"
+      ref={containerRef}
+      onScroll={onContainerScroll}
+      style={{
+        overflowX: hasHorizontalScrollBar ? "scroll" : "hidden",
+        overflowY: hasVerticalScrollBar ? "scroll" : "hidden",
+        maxHeight: minHeight,
+        maxWidth: minWidth,
+      }}
+    >
       <div
-        data-testid="scroller-container"
-        className="scroller-container"
-        ref={this.scrollerContainer}
-        onScroll={this.onContainerScroll}
+        className="scroller-content"
         style={{
-          overflowX: hasHorizontalScrollBar ? "scroll" : "hidden",
-          overflowY: hasVerticalScrollBar ? "scroll" : "hidden",
-          maxHeight: minHeight,
-          maxWidth: minWidth,
+          minWidth: minWidth - verticalScrollBar,
+          minHeight: minHeight - horizontalScrollBar,
         }}
       >
-        <div
-          className="scroller-content"
-          style={{
-            minWidth: minWidth - verticalScrollBar,
-            minHeight: minHeight - horizontalScrollBar,
-          }}
-        >
-          {newChildren}
-        </div>
-        <div
-          className="scroller-scrollbar"
-          style={{
-            minWidth: virtualWidth + verticalScrollBar,
-            minHeight: virtualHeight + horizontalScrollBar - (hasVerticalScrollBar ? height : 0),
-          }}
-        />
+        {children}
       </div>
-    );
-  }
-}
+      <div
+        className="scroller-scrollbar"
+        style={{
+          minWidth: virtualWidth + verticalScrollBar,
+          minHeight: virtualHeight + horizontalScrollBar - (hasVerticalScrollBar ? height : 0),
+        }}
+      />
+    </div>
+  );
+});
 
 export default Scroller;

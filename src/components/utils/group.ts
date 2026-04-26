@@ -33,7 +33,7 @@ export function getGroupBranches(groups: Group[] = []): {
   const depth = equalizeGroupDepths(clonedGroups);
 
   const branches = groupsToBranches(clonedGroups);
-  const groupBranches = branches.reduce((acc, branche) => {
+  const groupBranches = branches.reduce<Record<string, GroupBranch>>((acc, branche) => {
     const leaves = getLeaves(branche);
     acc[leaves[0].id] = branche;
     return acc;
@@ -78,7 +78,7 @@ export function getMergedBranches(branches: GroupBranch[]): GroupBranch[] {
 export function getColumnBranches(
   groupBranches: Record<string, GroupBranch>,
   columns: IColumns = {},
-  visibleColumnIndexes: number[] = []
+  visibleColumnIndexes: number[] = [],
 ): GroupBranch[] {
   return visibleColumnIndexes.reduce<GroupBranch[]>((acc, cellIndex) => {
     const column = columns[cellIndex];
